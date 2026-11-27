@@ -1,0 +1,429 @@
+import {
+  AXES,
+  DEMOGRAPHIC_QUESTIONS,
+  LIKERT_OPTIONS,
+  QUESTIONNAIRE_META,
+  ALL_LIKERT_ITEMS,
+  LIKERT_SCORE_MAP,
+} from '../data/questionnaire';
+
+export interface LinkedFormInfo {
+  formId: string;
+  responderId: string;
+  responderUri: string;
+  editUrl: string;
+  title: string;
+  linkedAt?: string;
+  questionCount?: number;
+  signature?: string;
+  syncedQueuedCount?: number;
+}
+
+export interface ParsedFormResponse {
+  responseId: string;
+  createTime: string;
+  lastSubmittedTime: string;
+  demographics: Record<string, string>;
+  items: Record<string, string>;
+  numericScores: Record<string, number>;
+}
+
+function normalizeArabicText(input: string): string {
+  return input
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/^\d+[\.\-\)]\s*/, '')
+    .replace(/[()«»"':،.؟!]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractResponderId(urlOrId: string): string {
+  const trimmed = urlOrId.trim();
+  const match = trimmed.match(/\/forms\/d\/e\/([a-zA-Z0-9_-]+)/);
+  if (match && match[1]) return match[1];
+  return trimmed;
+}
+
+export function extractFormId(urlOrId: string): string {
+  const trimmed = urlOrId.trim();
+  const match = trimmed.match(/\/forms\/d\/(?!e\/)([a-zA-Z0-9_-]+)/);
+  if (match && match[1]) return match[1];
+  return trimmed;
+}
+
+export async function verifyAuthorizedResearcher(
+  accessToken: string
+): Promise<{ authorized: boolean; error?: string }> {
+  const res = await fetch('/api/researcher/verify', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.authorized) {
+    return {
+      authorized: false,
+      error:
+        data.error ||
+        'عذراً، لوحة الباحث وربط الردود مقتصرة على الحساب المعتمد للباحثة فقط.',
+    };
+  }
+  return { authorized: true };
+}
+
+export async function createAndPopulateGoogleForm(
+  accessToken: string
+): Promise<LinkedFormInfo> {
+  // 1. Create empty Google Form
+  const createRes = await fetch('https://forms.googleapis.com/v1/forms', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      info: {
+        title:
+          'أداة الاستبانة: تقويم سياسات التعلم الرقمي في ضوء أبعاد ستيفلبيم (CIPP) ومعايير التحول الرقمي',
+        documentTitle:
+          'استبانة تقويم سياسات التعلم الرقمي - الباحثة أسماء سمير قريناوي',
+      },
+    }),
+  });
+
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    throw new Error(`فشل إنشاء نموذج جوجل: ${errText}`);
+  }
+
+  const createdForm = await createRes.json();
+  const formId: string = createdForm.formId;
+  const safeFormId = encodeURIComponent(formId.trim());
+
+  // 2. Build batchUpdate requests for description, demographics, and all 58 items
+  const requests: Array<Record<string, unknown>> = [];
+  let index = 0;
+
+  requests.push({
+    updateFormInfo: {
+      info: {
+        description: `${QUESTIONNAIRE_META.university} - ${QUESTIONNAIRE_META.college}\n${QUESTIONNAIRE_META.program}\n\n${QUESTIONNAIRE_META.purposeParagraph}\n\n${QUESTIONNAIRE_META.researcher} | ${QUESTIONNAIRE_META.supervisor}`,
+      },
+      updateMask: 'description',
+    },
+  });
+
+  // Section 1 header
+  requests.push({
+    createItem: {
+      item: {
+        title: QUESTIONNAIRE_META.part1Title,
+        description: QUESTIONNAIRE_META.part1Instruction,
+        textItem: {},
+      },
+      location: { index: index++ },
+    },
+  });
+
+  // 8 demographic questions
+  for (const dq of DEMOGRAPHIC_QUESTIONS) {
+    if (dq.type === 'choice' && dq.options) {
+      requests.push({
+        createItem: {
+          item: {
+            title: `${dq.number}. ${dq.label}`,
+            questionItem: {
+              question: {
+                required: false,
+                choiceQuestion: {
+                  type: 'RADIO',
+                  options: dq.options.map((opt) => ({ value: opt })),
+                },
+              },
+            },
+          },
+          location: { index: index++ },
+        },
+      });
+    } else {
+      requests.push({
+        createItem: {
+          item: {
+            title: `${dq.number}. ${dq.label}`,
+            questionItem: {
+              question: {
+                required: false,
+                textQuestion: { paragraph: false },
+              },
+            },
+          },
+          location: { index: index++ },
+        },
+      });
+    }
+  }
+
+  // Section 2 header
+  requests.push({
+    createItem: {
+      item: {
+        title: QUESTIONNAIRE_META.part2Title,
+        description: QUESTIONNAIRE_META.part2Intro,
+        textItem: {},
+      },
+      location: { index: index++ },
+    },
+  });
+
+  const likertChoiceOptions = LIKERT_OPTIONS.map((opt) => ({ value: opt.value }));
+
+  // Axes, domains, and all 58 items
+  for (const axis of AXES) {
+    for (const domain of axis.domains) {
+      requests.push({
+        createItem: {
+          item: {
+            title: `${axis.title} — ${domain.title}`,
+            description: domain.description ?? axis.description ?? '',
+            textItem: {},
+          },
+          location: { index: index++ },
+        },
+      });
+
+      for (const item of domain.items) {
+        requests.push({
+          createItem: {
+            item: {
+              title: `${item.number}. ${item.text}`,
+              questionItem: {
+                question: {
+                  required: false,
+                  choiceQuestion: {
+                    type: 'RADIO',
+                    options: likertChoiceOptions,
+                  },
+                },
+              },
+            },
+            location: { index: index++ },
+          },
+        });
+      }
+    }
+  }
+
+  const batchRes = await fetch(
+    `https://forms.googleapis.com/v1/forms/${safeFormId}:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ requests }),
+    }
+  );
+
+  if (!batchRes.ok) {
+    const errText = await batchRes.text();
+    throw new Error(`فشل إضافة فقرات الاستبانة إلى نموذج جوجل: ${errText}`);
+  }
+
+  // 3. Publish the form so respondents can submit immediately (multiple times, no email required)
+  try {
+    await fetch(
+      `https://forms.googleapis.com/v1/forms/${safeFormId}:setPublishSettings`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          publishSettings: {
+            publishState: {
+              isPublished: true,
+              isAcceptingResponses: true,
+            },
+          },
+        }),
+      }
+    );
+  } catch (e) {
+    console.warn('setPublishSettings skipped or unsupported:', e);
+  }
+
+  // 4. Fetch updated form metadata to get responderUri
+  const getRes = await fetch(
+    `https://forms.googleapis.com/v1/forms/${safeFormId}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (!getRes.ok) {
+    const errText = await getRes.text();
+    throw new Error(`تعذر قراءة بيانات النموذج بعد إنشائه: ${errText}`);
+  }
+
+  const fullForm = await getRes.json();
+  const responderUri: string = fullForm.responderUri || '';
+  const responderId = extractResponderId(responderUri);
+  const editUrl = `https://docs.google.com/forms/d/${formId}/edit`;
+
+  const linkedInfo: LinkedFormInfo = {
+    formId,
+    responderId,
+    responderUri,
+    editUrl,
+    title:
+      fullForm.info?.title ||
+      createdForm.info?.title ||
+      'استبانة تقويم سياسات التعلم الرقمي',
+    linkedAt: new Date().toISOString(),
+  };
+
+  // Register on backend with authenticated owner token
+  const regRes = await fetch('/api/google-form/register', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(linkedInfo),
+  });
+
+  if (!regRes.ok) {
+    const errJson = await regRes.json().catch(() => ({}));
+    throw new Error(errJson.error || 'تعذر ربط النموذج بالخادم.');
+  }
+
+  const regData = await regRes.json();
+  return {
+    ...(regData.form || linkedInfo),
+    syncedQueuedCount: regData.syncedQueuedCount || 0,
+  };
+}
+
+export async function fetchGoogleFormInfo(
+  accessToken: string,
+  formId: string
+): Promise<any> {
+  const safeFormId = encodeURIComponent(formId.trim());
+  const res = await fetch(`https://forms.googleapis.com/v1/forms/${safeFormId}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`تعذر الوصول إلى نموذج جوجل (${res.status}): ${errText}`);
+  }
+  return res.json();
+}
+
+export async function fetchGoogleFormResponses(
+  accessToken: string,
+  formId: string
+): Promise<ParsedFormResponse[]> {
+  const safeFormId = encodeURIComponent(formId.trim());
+  const [formDoc, responsesData] = await Promise.all([
+    fetchGoogleFormInfo(accessToken, formId),
+    fetch(`https://forms.googleapis.com/v1/forms/${safeFormId}/responses`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }).then(async (r) => {
+      if (!r.ok) {
+        const txt = await r.text();
+        throw new Error(`تعذر جلب الردود من جوجل (${r.status}): ${txt}`);
+      }
+      return r.json();
+    }),
+  ]);
+
+  const questionIdToKey = new Map<string, string>();
+  const normDemographics = DEMOGRAPHIC_QUESTIONS.map((dq) => ({
+    key: dq.id,
+    norm: normalizeArabicText(dq.label),
+  }));
+  const normItems = ALL_LIKERT_ITEMS.map((item) => ({
+    key: item.id,
+    norm: normalizeArabicText(item.text),
+  }));
+
+  const items: any[] = formDoc.items || [];
+  let fallbackIndex = 0;
+  const canonicalOrder = [
+    ...DEMOGRAPHIC_QUESTIONS.map((d) => d.id),
+    ...ALL_LIKERT_ITEMS.map((q) => q.id),
+  ];
+
+  for (const item of items) {
+    const qId = item?.questionItem?.question?.questionId;
+    if (!qId) continue;
+
+    const normTitle = normalizeArabicText(item.title || '');
+    const matchedDemo = normDemographics.find(
+      (d) => normTitle === d.norm || normTitle.includes(d.norm)
+    );
+    if (matchedDemo) {
+      questionIdToKey.set(qId, matchedDemo.key);
+      fallbackIndex++;
+      continue;
+    }
+
+    const matchedLikert = normItems.find(
+      (q) => normTitle === q.norm || normTitle.includes(q.norm)
+    );
+    if (matchedLikert) {
+      questionIdToKey.set(qId, matchedLikert.key);
+      fallbackIndex++;
+      continue;
+    }
+
+    if (fallbackIndex < canonicalOrder.length) {
+      questionIdToKey.set(qId, canonicalOrder[fallbackIndex]);
+    }
+    fallbackIndex++;
+  }
+
+  const rawResponses: any[] = responsesData.responses || [];
+  return rawResponses
+    .map((resp) => {
+      const demographics: Record<string, string> = {};
+      const itemAnswers: Record<string, string> = {};
+      const numericScores: Record<string, number> = {};
+
+      const answersObj = resp.answers || {};
+      for (const [qId, ansVal] of Object.entries<any>(answersObj)) {
+        const canonicalKey = questionIdToKey.get(qId);
+        if (!canonicalKey) continue;
+
+        const textVal =
+          ansVal?.textAnswers?.answers?.[0]?.value ?? '';
+        if (!textVal) continue;
+
+        if (canonicalKey.startsWith('demo_')) {
+          demographics[canonicalKey] = textVal;
+        } else if (canonicalKey.startsWith('q_')) {
+          itemAnswers[canonicalKey] = textVal;
+          if (LIKERT_SCORE_MAP[textVal] !== undefined) {
+            numericScores[canonicalKey] = LIKERT_SCORE_MAP[textVal];
+          }
+        }
+      }
+
+      return {
+        responseId: resp.responseId,
+        createTime: resp.createTime,
+        lastSubmittedTime: resp.lastSubmittedTime,
+        demographics,
+        items: itemAnswers,
+        numericScores,
+      };
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.lastSubmittedTime).getTime() -
+        new Date(a.lastSubmittedTime).getTime()
+    );
+}
