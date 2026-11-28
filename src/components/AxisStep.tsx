@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, Filter } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ArrowLeft, ArrowRight, Check, Filter, Info } from 'lucide-react';
 import {
   Axis,
   LIKERT_OPTIONS,
@@ -16,6 +16,7 @@ interface AxisStepProps {
   onPrev: () => void;
   onNext: () => void;
   showPart2Intro?: boolean;
+  validationTrigger?: number;
 }
 
 export const AxisStep: React.FC<AxisStepProps> = ({
@@ -27,12 +28,60 @@ export const AxisStep: React.FC<AxisStepProps> = ({
   onPrev,
   onNext,
   showPart2Intro = false,
+  validationTrigger = 0,
 }) => {
   const [selectedDomainId, setSelectedDomainId] = useState<string>('all');
   const [unansweredOnly, setUnansweredOnly] = useState<boolean>(false);
+  const [showIncompleteNotice, setShowIncompleteNotice] = useState<boolean>(false);
 
   const allAxisItems = axis.domains.flatMap((d) => d.items);
-  const answeredInAxis = allAxisItems.filter((item) => Boolean(values[item.id])).length;
+  const missingItems = allAxisItems.filter((item) => !values[item.id]);
+  const answeredInAxis = allAxisItems.length - missingItems.length;
+
+  // Reset filters and notice when switching axes
+  useEffect(() => {
+    setSelectedDomainId('all');
+    setUnansweredOnly(false);
+    setShowIncompleteNotice(false);
+  }, [axis.id]);
+
+  // Clear notice automatically as soon as all items are answered
+  useEffect(() => {
+    if (missingItems.length === 0 && showIncompleteNotice) {
+      setShowIncompleteNotice(false);
+    }
+  }, [missingItems.length, showIncompleteNotice]);
+
+  const scrollToFirstMissing = () => {
+    if (missingItems.length === 0) return;
+    const first = missingItems[0];
+    if (selectedDomainId !== 'all' && selectedDomainId !== first.domainId) {
+      setSelectedDomainId('all');
+    }
+    setTimeout(() => {
+      const el = document.getElementById(`field-${first.id}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 70);
+  };
+
+  useEffect(() => {
+    if (validationTrigger > 0 && missingItems.length > 0) {
+      setShowIncompleteNotice(true);
+      scrollToFirstMissing();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [validationTrigger]);
+
+  const handleNextClick = () => {
+    if (missingItems.length > 0) {
+      setShowIncompleteNotice(true);
+      scrollToFirstMissing();
+      return;
+    }
+    onNext();
+  };
 
   const visibleDomains = axis.domains
     .filter((d) => selectedDomainId === 'all' || d.id === selectedDomainId)
@@ -77,6 +126,53 @@ export const AxisStep: React.FC<AxisStepProps> = ({
             مكتمل: {answeredInAxis} / {allAxisItems.length}
           </div>
         </div>
+
+        {/* Gentle Incomplete Visual Notice */}
+        {showIncompleteNotice && missingItems.length > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-400/40 bg-amber-500/10 p-4 text-sm text-amber-100"
+          >
+            <div className="flex items-start gap-3">
+              <Info className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+              <div>
+                <p className="font-semibold text-amber-200 tabular-nums">
+                  لطفاً، تبقّى ({missingItems.length}) فقرة في هذا المحور لم تتم الإجابة عنها بعد
+                </p>
+                <p className="mt-0.5 text-xs text-amber-200/80">
+                  مشاركتك الكاملة تضمن دقة النتائج البحثية. تم تمييز الفقرات المتبقية أدناه.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedDomainId('all');
+                  setUnansweredOnly(true);
+                }}
+                className="min-h-[36px] rounded-lg border border-amber-400/50 bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-slate-800 whitespace-nowrap tabular-nums"
+              >
+                عرض المتبقية فقط ({missingItems.length})
+              </button>
+              <button
+                type="button"
+                onClick={scrollToFirstMissing}
+                className="min-h-[36px] rounded-lg border border-amber-400/50 bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-slate-800 whitespace-nowrap"
+              >
+                الانتقال لأول فقرة متبقية
+              </button>
+              <button
+                type="button"
+                onClick={onNext}
+                className="min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-medium text-amber-200/90 underline-offset-4 hover:underline whitespace-nowrap"
+              >
+                المتابعة مؤقتاً
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Interactive Domain Filter & Unanswered Filter Toolbar */}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
@@ -132,7 +228,7 @@ export const AxisStep: React.FC<AxisStepProps> = ({
             <span>
               {unansweredOnly
                 ? 'عرض جميع الفقرات'
-                : `غير المجاب عنها (${allAxisItems.length - answeredInAxis})`}
+                : `غير المجاب عنها (${missingItems.length})`}
             </span>
           </button>
         </div>
@@ -182,6 +278,7 @@ export const AxisStep: React.FC<AxisStepProps> = ({
                 <div className="divide-y divide-slate-800/80">
                   {domain.items.map((item) => {
                     const selected = values[item.id];
+                    const isMissingHighlight = showIncompleteNotice && !selected;
                     return (
                       <div
                         key={item.id}
@@ -189,6 +286,8 @@ export const AxisStep: React.FC<AxisStepProps> = ({
                         className={`py-4 px-3 transition-colors rounded-lg ${
                           selected
                             ? 'bg-emerald-950/20'
+                            : isMissingHighlight
+                            ? 'border border-amber-400/45 bg-amber-500/[0.07]'
                             : 'hover:bg-slate-800/35'
                         }`}
                       >
@@ -198,14 +297,23 @@ export const AxisStep: React.FC<AxisStepProps> = ({
                               className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-bold tabular-nums transition-colors ${
                                 selected
                                   ? 'bg-emerald-600 text-white'
+                                  : isMissingHighlight
+                                  ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
                                   : 'bg-slate-800 text-slate-300'
                               }`}
                             >
                               {item.number}
                             </span>
-                            <p className="text-base leading-relaxed tracking-[0.005em] text-slate-100">
-                              {item.text}
-                            </p>
+                            <div className="flex-1">
+                              <p className="text-base leading-relaxed tracking-[0.005em] text-slate-100">
+                                {item.text}
+                              </p>
+                              {isMissingHighlight && (
+                                <span className="mt-1 inline-block text-xs font-medium text-amber-300">
+                                  يرجى اختيار درجة التوافر لهذه الفقرة
+                                </span>
+                              )}
+                            </div>
                           </div>
 
                           <div
@@ -225,6 +333,8 @@ export const AxisStep: React.FC<AxisStepProps> = ({
                                   className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg border px-2 py-2 text-center text-xs font-medium transition-all duration-150 focus-visible:outline-2 focus-visible:outline-emerald-400 ${
                                     isSelected
                                       ? 'border-emerald-400 bg-emerald-600 text-white font-semibold shadow-md shadow-emerald-950/50'
+                                      : isMissingHighlight
+                                      ? 'border-amber-400/35 bg-[#0F172A]/85 text-slate-200 hover:-translate-y-0.5 hover:border-amber-300 hover:bg-slate-800'
                                       : 'border-slate-700/80 bg-[#0F172A]/80 text-slate-200 hover:-translate-y-0.5 hover:border-slate-500 hover:bg-slate-800'
                                   }`}
                                 >
@@ -261,7 +371,7 @@ export const AxisStep: React.FC<AxisStepProps> = ({
 
           <button
             type="button"
-            onClick={onNext}
+            onClick={handleNextClick}
             className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white transition-all duration-150 hover:bg-emerald-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 whitespace-nowrap shrink-0"
           >
             <span>{nextLabel}</span>

@@ -21,9 +21,11 @@ import {
 } from '../data/questionnaire';
 import {
   createAndPopulateGoogleForm,
+  encodeEntryIdsParam,
   fetchGoogleFormResponses,
   LinkedFormInfo,
   ParsedFormResponse,
+  safeParseJsonResponse,
 } from '../services/googleForms';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -62,6 +64,7 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [copiedShareLink, setCopiedShareLink] = useState(false);
+  const [copiedEnvId, setCopiedEnvId] = useState(false);
 
   const [responses, setResponses] = useState<ParsedFormResponse[]>([]);
   const [isLoadingResponses, setIsLoadingResponses] = useState(false);
@@ -71,6 +74,7 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
     null | 'unlink' | 'replace_create'
   >(null);
 
+  const encodedEntries = encodeEntryIdsParam(linkedForm?.entryIds);
   const shareableUrl = linkedForm
     ? `${window.location.origin}/?r=${encodeURIComponent(
         linkedForm.responderId
@@ -78,6 +82,8 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
         linkedForm.signature
           ? `&sig=${encodeURIComponent(linkedForm.signature)}`
           : ''
+      }${
+        encodedEntries ? `&e=${encodeURIComponent(encodedEntries)}` : ''
       }${
         linkedForm.formId
           ? `&f=${encodeURIComponent(linkedForm.formId)}`
@@ -154,9 +160,9 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
           Authorization: `Bearer ${accessToken}`,
         },
       });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || 'تعذر فك ارتباط النموذج.');
+      const parsed = await safeParseJsonResponse(res);
+      if (parsed.isJson && !res.ok) {
+        throw new Error(parsed.data?.error || 'تعذر فك ارتباط النموذج.');
       }
       onFormLinked(null);
       setResponses([]);
@@ -176,6 +182,17 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
       setTimeout(() => setCopiedShareLink(false), 2500);
     } catch {
       setActionError('تعذر النسخ التلقائي. يمكنك تحديد الرابط ونسخه يدوياً.');
+    }
+  };
+
+  const handleCopyEnvId = async () => {
+    if (!linkedForm?.responderId) return;
+    try {
+      await navigator.clipboard.writeText(linkedForm.responderId);
+      setCopiedEnvId(true);
+      setTimeout(() => setCopiedEnvId(false), 2500);
+    } catch {
+      setActionError('تعذر النسخ التلقائي.');
     }
   };
 
@@ -450,6 +467,49 @@ export const ResearcherDashboard: React.FC<ResearcherDashboardProps> = ({
                         <span>معاينة النموذج الأصلي</span>
                       </a>
                     </div>
+                  </div>
+                </div>
+
+                {/* Vercel / External Serverless Environment Variable Helper */}
+                <div className="rounded-lg border border-slate-800 bg-[#0F172A]/80 p-5">
+                  <div className="text-xs font-semibold text-amber-400">
+                    للاستضافة الخارجية (مثل Vercel)
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                    في حال استضافة المشروع على Vercel، أضيفي المتغير التالي في إعدادات البيئة (<span dir="ltr" className="font-mono text-slate-200">Environment Variables</span>) ثم أعيدي النشر (<span dir="ltr" className="font-mono text-slate-200">Redeploy</span>) ليعمل الرابط الرئيسي مباشرةً دون الحاجة لمعاملات إضافية:
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <span
+                      dir="ltr"
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-emerald-400"
+                    >
+                      GOOGLE_FORM_RESPONDER_ID
+                    </span>
+                    <input
+                      type="text"
+                      readOnly
+                      dir="ltr"
+                      value={linkedForm.responderId}
+                      onClick={(e) => (e.target as HTMLInputElement).select()}
+                      className="min-h-[38px] flex-1 min-w-[200px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopyEnvId}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-700 whitespace-nowrap shrink-0"
+                    >
+                      {copiedEnvId ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          <span>تم النسخ</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>نسخ القيمة</span>
+                        </>
+                      )}
+                    </button>
                   </div>
                 </div>
 

@@ -16,7 +16,10 @@ import {
   logout,
 } from './services/auth';
 import {
+  decodeEntryIdsParam,
   LinkedFormInfo,
+  safeParseJsonResponse,
+  submitDirectlyToGoogleForm,
   verifyAuthorizedResearcher,
 } from './services/googleForms';
 import { Header, AppView, QuestionnaireStep } from './components/Header';
@@ -27,6 +30,7 @@ import { ReviewStep } from './components/ReviewStep';
 import { ResearcherDashboard } from './components/ResearcherDashboard';
 
 const DRAFT_STORAGE_KEY = 'qou_cipp_survey_draft_v1';
+const LINKED_FORM_STORAGE_KEY = 'qou_cipp_linked_form_v1';
 
 interface SavedDraft {
   demographics: Record<string, string>;
@@ -60,6 +64,7 @@ export default function App() {
     isAdminRoute() ? 'researcher' : 'questionnaire'
   );
   const [activeStep, setActiveStep] = useState<QuestionnaireStep>('intro');
+  const [validationTrigger, setValidationTrigger] = useState<number>(0);
 
   const initialDraft = loadDraft();
   const [demographics, setDemographics] = useState<Record<string, string>>(
@@ -126,26 +131,88 @@ export default function App() {
 
   useEffect(() => {
     const checkStatus = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const rParam = params.get('r') || '';
+      const sigParam = params.get('sig') || '';
+      const eParam = decodeEntryIdsParam(params.get('e'));
+      const fParam = params.get('f') || '';
+
       try {
-        const params = new URLSearchParams(window.location.search);
-        const rParam = params.get('r') || '';
-        const sigParam = params.get('sig') || '';
-        const fParam = params.get('f') || '';
         const query = rParam
           ? `?r=${encodeURIComponent(rParam)}&sig=${encodeURIComponent(
               sigParam
             )}${fParam ? `&f=${encodeURIComponent(fParam)}` : ''}`
           : '';
         const res = await fetch(`/api/google-form/status${query}`);
-        const data = await res.json();
-        if (res.ok && data.linked && data.form) {
-          setLinkedForm(data.form);
-        } else {
-          setLinkedForm(null);
+        const parsed = await safeParseJsonResponse(res);
+        if (parsed.isJson && res.ok && parsed.data?.linked && parsed.data?.form) {
+          setLinkedForm(parsed.data.form);
+          try {
+            localStorage.setItem(
+              LINKED_FORM_STORAGE_KEY,
+              JSON.stringify(parsed.data.form)
+            );
+          } catch {
+            // ignore
+          }
+          return;
         }
       } catch {
-        setLinkedForm(null);
+        // fall through to URL / localStorage fallback
       }
+
+      if (rParam && eParam && eParam.length > 0) {
+        const urlForm: LinkedFormInfo = {
+          formId: fParam,
+          responderId: rParam,
+          responderUri: `https://docs.google.com/forms/d/e/${rParam}/viewform`,
+          editUrl: fParam ? `https://docs.google.com/forms/d/${fParam}/edit` : '',
+          title: 'استبانة تقويم سياسات التعلم الرقمي (CIPP)',
+          signature: sigParam || undefined,
+          entryIds: eParam,
+        };
+        setLinkedForm(urlForm);
+        try {
+          localStorage.setItem(LINKED_FORM_STORAGE_KEY, JSON.stringify(urlForm));
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const envResponder = (
+        import.meta.env.VITE_GOOGLE_FORM_RESPONDER_ID || ''
+      ).trim();
+      if (envResponder) {
+        const envEntries = decodeEntryIdsParam(
+          import.meta.env.VITE_GOOGLE_FORM_ENTRY_IDS || ''
+        );
+        const envForm: LinkedFormInfo = {
+          formId: (import.meta.env.VITE_GOOGLE_FORM_ID || '').trim(),
+          responderId: envResponder,
+          responderUri: `https://docs.google.com/forms/d/e/${envResponder}/viewform`,
+          editUrl: '',
+          title: 'استبانة تقويم سياسات التعلم الرقمي (CIPP)',
+          entryIds: envEntries,
+        };
+        setLinkedForm(envForm);
+        return;
+      }
+
+      try {
+        const saved = localStorage.getItem(LINKED_FORM_STORAGE_KEY);
+        if (saved) {
+          const parsedSaved = JSON.parse(saved) as LinkedFormInfo;
+          if (parsedSaved?.responderId) {
+            setLinkedForm(parsedSaved);
+            return;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      setLinkedForm(null);
     };
     checkStatus();
   }, []);
@@ -210,9 +277,45 @@ export default function App() {
     []
   );
 
-  const navigateStep = (step: QuestionnaireStep) => {
+  const forceNavigateStep = (step: QuestionnaireStep) => {
     setActiveStep(step);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const isCurrentStepIncomplete = (): boolean => {
+    if (activeStep === 'demographics') {
+      return DEMOGRAPHIC_QUESTIONS.some((d) => !(demographics[d.id] || '').trim());
+    }
+    if (activeStep === 'axis_1') {
+      return AXES[0].domains.flatMap((d) => d.items).some((i) => !items[i.id]);
+    }
+    if (activeStep === 'axis_2') {
+      return AXES[1].domains.flatMap((d) => d.items).some((i) => !items[i.id]);
+    }
+    if (activeStep === 'axis_3') {
+      return AXES[2].domains.flatMap((d) => d.items).some((i) => !items[i.id]);
+    }
+    return false;
+  };
+
+  const navigateStep = (targetStep: QuestionnaireStep) => {
+    const order: QuestionnaireStep[] = [
+      'intro',
+      'demographics',
+      'axis_1',
+      'axis_2',
+      'axis_3',
+      'review',
+    ];
+    const currentIdx = order.indexOf(activeStep);
+    const targetIdx = order.indexOf(targetStep);
+
+    // Gently alert user if moving forward while current section still has unanswered items
+    if (targetIdx > currentIdx && isCurrentStepIncomplete()) {
+      setValidationTrigger((prev) => prev + 1);
+      return;
+    }
+    forceNavigateStep(targetStep);
   };
 
   const handleJumpToField = (step: QuestionnaireStep, fieldId: string) => {
@@ -240,15 +343,43 @@ export default function App() {
           items,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'تعذر إرسال الاستبانة.');
+      const parsed = await safeParseJsonResponse(res);
+
+      if (parsed.isJson) {
+        if (!res.ok) {
+          throw new Error(parsed.data?.error || 'تعذر إرسال الاستبانة.');
+        }
+        setSubmittedReceipt({
+          submittedAt: parsed.data.submittedAt,
+          mappedFieldsCount: parsed.data.mappedFieldsCount,
+        });
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+        return;
       }
-      setSubmittedReceipt({
-        submittedAt: data.submittedAt,
-        mappedFieldsCount: data.mappedFieldsCount,
-      });
-      localStorage.removeItem(DRAFT_STORAGE_KEY);
+
+      // Fallback when running on static Shared App preview without Express /api/submit
+      if (
+        linkedForm?.responderId &&
+        linkedForm?.entryIds &&
+        linkedForm.entryIds.length > 0
+      ) {
+        const mappedFieldsCount = await submitDirectlyToGoogleForm(
+          linkedForm.responderId,
+          linkedForm.entryIds,
+          demographics,
+          items
+        );
+        setSubmittedReceipt({
+          submittedAt: new Date().toISOString(),
+          mappedFieldsCount,
+        });
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+        return;
+      }
+
+      throw new Error(
+        'تعذر الوصول إلى خادم الاستبانة على هذا الرابط الثابت. يرجى فتح رابط المشاركة الكامل المعتمد من الباحثة لإرسال الرد مباشرة إلى نموذج جوجل.'
+      );
     } catch (err: unknown) {
       const msg =
         err instanceof Error ? err.message : 'حدث خطأ أثناء إرسال الاستبانة.';
@@ -559,8 +690,9 @@ export default function App() {
                   <DemographicsStep
                     values={demographics}
                     onChange={handleDemographicChange}
-                    onPrev={() => navigateStep('intro')}
-                    onNext={() => navigateStep('axis_1')}
+                    onPrev={() => forceNavigateStep('intro')}
+                    onNext={() => forceNavigateStep('axis_1')}
+                    validationTrigger={validationTrigger}
                   />
                 )}
 
@@ -571,9 +703,10 @@ export default function App() {
                     onChange={handleLikertChange}
                     prevLabel="البيانات الأولية"
                     nextLabel="المحور الثاني: معايير التحول الرقمي"
-                    onPrev={() => navigateStep('demographics')}
-                    onNext={() => navigateStep('axis_2')}
+                    onPrev={() => forceNavigateStep('demographics')}
+                    onNext={() => forceNavigateStep('axis_2')}
                     showPart2Intro
+                    validationTrigger={validationTrigger}
                   />
                 )}
 
@@ -584,8 +717,9 @@ export default function App() {
                     onChange={handleLikertChange}
                     prevLabel="المحور الأول (CIPP)"
                     nextLabel="المحور الثالث: جودة المخرجات التعليمية"
-                    onPrev={() => navigateStep('axis_1')}
-                    onNext={() => navigateStep('axis_3')}
+                    onPrev={() => forceNavigateStep('axis_1')}
+                    onNext={() => forceNavigateStep('axis_3')}
+                    validationTrigger={validationTrigger}
                   />
                 )}
 
@@ -596,8 +730,9 @@ export default function App() {
                     onChange={handleLikertChange}
                     prevLabel="المحور الثاني (التحول الرقمي)"
                     nextLabel="المراجعة النهائية والإرسال"
-                    onPrev={() => navigateStep('axis_2')}
-                    onNext={() => navigateStep('review')}
+                    onPrev={() => forceNavigateStep('axis_2')}
+                    onNext={() => forceNavigateStep('review')}
+                    validationTrigger={validationTrigger}
                   />
                 )}
 

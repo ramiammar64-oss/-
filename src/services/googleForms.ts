@@ -7,6 +7,10 @@ import {
   LIKERT_SCORE_MAP,
 } from '../data/questionnaire';
 
+// SHA-256 digest of authorized researcher email (plaintext email is never stored in client code)
+const AUTHORIZED_OWNER_EMAIL_SHA256 =
+  '7e25c2e4d5f5ff260c8e761441a9e5360d903ce06a11ed726e96ab3ffc0a0ca9';
+
 export interface LinkedFormInfo {
   formId: string;
   responderId: string;
@@ -16,6 +20,7 @@ export interface LinkedFormInfo {
   linkedAt?: string;
   questionCount?: number;
   signature?: string;
+  entryIds?: string[];
   syncedQueuedCount?: number;
 }
 
@@ -26,6 +31,42 @@ export interface ParsedFormResponse {
   demographics: Record<string, string>;
   items: Record<string, string>;
   numericScores: Record<string, number>;
+}
+
+export async function safeParseJsonResponse(res: Response): Promise<{
+  isJson: boolean;
+  data: any;
+  rawText: string;
+}> {
+  const rawText = await res.text();
+  try {
+    const data = JSON.parse(rawText);
+    return { isJson: true, data, rawText };
+  } catch {
+    return { isJson: false, data: null, rawText };
+  }
+}
+
+export function encodeEntryIdsParam(entryIds?: string[]): string {
+  if (!entryIds || entryIds.length === 0) return '';
+  return entryIds.join(',');
+}
+
+export function decodeEntryIdsParam(raw?: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  const parts = raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => /^\d+$/.test(p));
+  return parts.length > 0 ? parts : undefined;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value.trim().toLowerCase());
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 function normalizeArabicText(input: string): string {
@@ -54,22 +95,102 @@ export function extractFormId(urlOrId: string): string {
 export async function verifyAuthorizedResearcher(
   accessToken: string
 ): Promise<{ authorized: boolean; error?: string }> {
-  const res = await fetch('/api/researcher/verify', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.authorized) {
+  try {
+    const res = await fetch('/api/researcher/verify', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    const parsed = await safeParseJsonResponse(res);
+    if (parsed.isJson) {
+      if (!res.ok || !parsed.data?.authorized) {
+        return {
+          authorized: false,
+          error:
+            parsed.data?.error ||
+            'عذراً، هذه الصفحة مخصصة لحساب الباحثة المعتمد فقط.',
+        };
+      }
+      return { authorized: true };
+    }
+  } catch {
+    // Fall back to direct Google userinfo + SHA-256 verification when running in static preview
+  }
+
+  // Fallback for static Shared App preview where /api/* is not hosted
+  try {
+    const userInfoRes = await fetch(
+      'https://www.googleapis.com/oauth2/v3/userinfo',
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (!userInfoRes.ok) {
+      return {
+        authorized: false,
+        error: 'تعذر التحقق من حساب جوجل.',
+      };
+    }
+    const profile = await userInfoRes.json();
+    const emailHash = await sha256Hex(profile.email || '');
+    if (profile.email_verified && emailHash === AUTHORIZED_OWNER_EMAIL_SHA256) {
+      return { authorized: true };
+    }
     return {
       authorized: false,
-      error:
-        data.error ||
-        'عذراً، لوحة الباحث وربط الردود مقتصرة على الحساب المعتمد للباحثة فقط.',
+      error: 'عذراً، هذه الصفحة مخصصة لحساب الباحثة المعتمد فقط.',
+    };
+  } catch {
+    return {
+      authorized: false,
+      error: 'تعذر التحقق من صلاحية الحساب.',
     };
   }
-  return { authorized: true };
+}
+
+export async function submitDirectlyToGoogleForm(
+  responderId: string,
+  entryIds: string[],
+  demographics: Record<string, string>,
+  items: Record<string, string>
+): Promise<number> {
+  const canonicalKeys = [
+    ...DEMOGRAPHIC_QUESTIONS.map((d) => d.id),
+    ...ALL_LIKERT_ITEMS.map((q) => q.id),
+  ];
+
+  const params = new URLSearchParams();
+  let mappedCount = 0;
+
+  canonicalKeys.forEach((key, idx) => {
+    const entryId = entryIds[idx];
+    if (!entryId || !/^\d+$/.test(entryId)) return;
+    const val = key.startsWith('demo_') ? demographics[key] : items[key];
+    if (typeof val === 'string' && val.trim() !== '') {
+      params.append(`entry.${entryId}`, val.trim());
+      mappedCount++;
+    }
+  });
+
+  if (mappedCount === 0) {
+    throw new Error('تعذر مطابقة الحقول مع نموذج جوجل.');
+  }
+
+  const formUrl = `https://docs.google.com/forms/d/e/${encodeURIComponent(
+    responderId
+  )}/formResponse`;
+
+  await fetch(formUrl, {
+    method: 'POST',
+    mode: 'no-cors',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+    },
+    body: params.toString(),
+  });
+
+  return mappedCount;
 }
 
 export async function createAndPopulateGoogleForm(
@@ -114,7 +235,6 @@ export async function createAndPopulateGoogleForm(
     },
   });
 
-  // Section 1 header
   requests.push({
     createItem: {
       item: {
@@ -126,7 +246,6 @@ export async function createAndPopulateGoogleForm(
     },
   });
 
-  // 8 demographic questions
   for (const dq of DEMOGRAPHIC_QUESTIONS) {
     if (dq.type === 'choice' && dq.options) {
       requests.push({
@@ -164,7 +283,6 @@ export async function createAndPopulateGoogleForm(
     }
   }
 
-  // Section 2 header
   requests.push({
     createItem: {
       item: {
@@ -178,7 +296,6 @@ export async function createAndPopulateGoogleForm(
 
   const likertChoiceOptions = LIKERT_OPTIONS.map((opt) => ({ value: opt.value }));
 
-  // Axes, domains, and all 58 items
   for (const axis of AXES) {
     for (const domain of axis.domains) {
       requests.push({
@@ -231,7 +348,7 @@ export async function createAndPopulateGoogleForm(
     throw new Error(`فشل إضافة فقرات الاستبانة إلى نموذج جوجل: ${errText}`);
   }
 
-  // 3. Publish the form so respondents can submit immediately (multiple times, no email required)
+  // 3. Publish the form so respondents can submit immediately
   try {
     await fetch(
       `https://forms.googleapis.com/v1/forms/${safeFormId}:setPublishSettings`,
@@ -285,7 +402,7 @@ export async function createAndPopulateGoogleForm(
     linkedAt: new Date().toISOString(),
   };
 
-  // Register on backend with authenticated owner token
+  // Register on backend with authenticated owner token (when server.ts is active)
   const regRes = await fetch('/api/google-form/register', {
     method: 'POST',
     headers: {
@@ -295,15 +412,19 @@ export async function createAndPopulateGoogleForm(
     body: JSON.stringify(linkedInfo),
   });
 
-  if (!regRes.ok) {
-    const errJson = await regRes.json().catch(() => ({}));
-    throw new Error(errJson.error || 'تعذر ربط النموذج بالخادم.');
+  const parsedReg = await safeParseJsonResponse(regRes);
+  if (!parsedReg.isJson) {
+    // Static preview environment without server.ts backend
+    return linkedInfo;
   }
 
-  const regData = await regRes.json();
+  if (!regRes.ok) {
+    throw new Error(parsedReg.data?.error || 'تعذر ربط النموذج بالخادم.');
+  }
+
   return {
-    ...(regData.form || linkedInfo),
-    syncedQueuedCount: regData.syncedQueuedCount || 0,
+    ...(parsedReg.data?.form || linkedInfo),
+    syncedQueuedCount: parsedReg.data?.syncedQueuedCount || 0,
   };
 }
 
