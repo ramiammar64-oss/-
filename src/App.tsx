@@ -104,6 +104,7 @@ export default function App() {
   }, [demographics, items]);
 
   useEffect(() => {
+    if (activeView !== 'researcher') return;
     const unsub = initAuth(
       async (authedUser, token) => {
         const verification = await verifyAuthorizedResearcher(token);
@@ -127,7 +128,7 @@ export default function App() {
       }
     );
     return () => unsub();
-  }, []);
+  }, [activeView]);
 
   useEffect(() => {
     const checkStatus = async () => {
