@@ -182,7 +182,7 @@ export default function App() {
       }
 
       const envResponder = (
-        import.meta.env.VITE_GOOGLE_FORM_RESPONDER_ID || ''
+        import.meta.env.VITE_GOOGLE_FORM_RESPONDER_ID || '1FAIpQLSd0njOS_nrSS2lhWMWbmZguwQgGdEgZKzBeVMaPKe06Yv4gSQ'
       ).trim();
       if (envResponder) {
         const envEntries = decodeEntryIdsParam(

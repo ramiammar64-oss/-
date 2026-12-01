@@ -185,6 +185,7 @@ interface ResolvedFormSchema {
 
 const formSchemaCache = new Map<string, ResolvedFormSchema>();
 let memoryLinkedForm: FormConfigRecord | null = null;
+let envFormResolutionError = "";
 let memoryQueued: QueuedSubmission[] = [];
 
 function normalizeArabicText(input: string): string {
@@ -496,10 +497,11 @@ async function submitToGoogleForm(
 }
 
 async function resolveEnvConfiguredForm(): Promise<FormConfigRecord | null> {
+  envFormResolutionError = '';
   const envResponderRaw =
     process.env.GOOGLE_FORM_RESPONDER_ID ||
     process.env.VITE_GOOGLE_FORM_RESPONDER_ID ||
-    '';
+    '1FAIpQLSd0njOS_nrSS2lhWMWbmZguwQgGdEgZKzBeVMaPKe06Yv4gSQ';
   const responderId = extractResponderIdFromInput(envResponderRaw);
   if (!responderId) return null;
 
@@ -519,7 +521,9 @@ async function resolveEnvConfiguredForm(): Promise<FormConfigRecord | null> {
     };
     memoryLinkedForm = record;
     return record;
-  } catch {
+  } catch (err) {
+    envFormResolutionError = err instanceof Error ? err.message : 'تعذر التحقق من نموذج جوجل.';
+    console.warn('Google Form environment configuration could not be resolved:', envFormResolutionError);
     return null;
   }
 }
@@ -598,7 +602,11 @@ export function createApiApp(): Express {
         }
       }
 
-      return res.json({ linked: false, form: null });
+      return res.json({
+        linked: false,
+        form: null,
+        error: envFormResolutionError || 'لم يتم ضبط GOOGLE_FORM_RESPONDER_ID في إعدادات البيئة.',
+      });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'خطأ غير متوقع';
       res.status(500).json({ linked: false, error: message });
